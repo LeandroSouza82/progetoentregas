@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { extrairComponentesEndereco, resultadoCorrespondeAoEndereco, buscarCoordenadas } from '../src/geoUtils.js';
+import { extrairComponentesEndereco, resultadoCorrespondeAoEndereco, buscarCoordenadas, selecionarImovelMapbox } from '../src/geoUtils.js';
+import { selecionarEnderecoGoogle } from '../src/services/googleAddressLookup.js';
 const pedido = 'Cond. Positano Rua Veneza 390 passa vinte palhoça';
 const leParque = 'R Najla Carone Guedert 821 Pagani - palhoça';
 
@@ -42,6 +43,89 @@ test('modo nível de rua aceita rua sem número, mas nunca outro número, rua ou
     assert.equal(resultadoCorrespondeAoEndereco(pedido, 'Rua Veneza, Palhoça', { road: 'Rua Veneza', house_number: '39' }, opcoes), false);
     assert.equal(resultadoCorrespondeAoEndereco(pedido, 'Rua Geraldo Jansem, Palhoça', {}, opcoes), false);
     assert.equal(resultadoCorrespondeAoEndereco(pedido, 'Rua Veneza, São José', {}, opcoes), false);
+});
+
+test('endereço conserva o CEP e usa o município do endereço mesmo quando a rua tem nome de cidade', () => {
+    const endereco = 'Rua São José, 210, Centro, Palhoça, SC, 88130-000';
+    const componentes = extrairComponentesEndereco(endereco);
+    assert.equal(componentes.cidade, 'Palhoça');
+    assert.equal(componentes.cep, '88130000');
+    assert.equal(resultadoCorrespondeAoEndereco(endereco, '', {
+        road: 'Rua São José', house_number: '210', city: 'Palhoça', postcode: '88131-100'
+    }, { exigirNumeroEstruturado: true }), false);
+});
+
+test('Mapbox usa a entrada física e rejeita interpolação, outro número e endereços ambíguos', () => {
+    const imovel = {
+        feature_type: 'address',
+        full_address: 'Rua Najla Carone Goedert, 821, Palhoça',
+        context: { address: { address_number: '821', street_name: 'Rua Najla Carone Goedert' }, place: { name: 'Palhoça' } },
+        match_code: { address_number: 'matched' },
+        coordinates: { latitude: -27.64, longitude: -48.68, accuracy: 'rooftop' }
+    };
+    const ponto = selecionarImovelMapbox(leParque, [{
+        properties: {
+            ...imovel,
+            coordinates: { ...imovel.coordinates, routable_points: [
+                { name: 'default', latitude: -27.64, longitude: -48.681 },
+                { name: 'entrance', latitude: -27.6401, longitude: -48.6801 }
+            ] }
+        }
+    }]);
+    assert.equal(ponto.lat, -27.6401);
+    assert.equal(ponto.entrada, true);
+    assert.equal(selecionarImovelMapbox(leParque, [{ properties: {
+        ...imovel, coordinates: { ...imovel.coordinates, accuracy: 'interpolated' }
+    } }]), null);
+    assert.equal(selecionarImovelMapbox(leParque, [{ properties: {
+        ...imovel, context: { ...imovel.context, address: { address_number: '822', street_name: 'Rua Najla Carone Goedert' } }
+    } }]), null);
+    assert.equal(selecionarImovelMapbox(leParque, [{ properties: imovel }, { properties: {
+        ...imovel, coordinates: { ...imovel.coordinates, latitude: -27.65 }
+    } }]), null);
+});
+
+test('aceita o nº 1333 da Avenida Presidente Kennedy em São José com a grafia do cadastro', () => {
+    const endereco = 'Av Presidente Kenedy 1333 sala 308 - Campinas São José';
+    const { rua, numero, bairro, cidade } = extrairComponentesEndereco(endereco);
+    assert.deepEqual({ rua, numero, bairro, cidade }, {
+        rua: 'Avenida Presidente Kennedy', numero: '1333', bairro: 'Campinas', cidade: 'São José'
+    });
+
+    const imovel = {
+        feature_type: 'address',
+        full_address: 'Avenida Presidente Kennedy, 1333, Kobrasol, São José',
+        context: {
+            address: { address_number: '1333', street_name: 'Avenida Presidente Kennedy' },
+            street: { name: 'Avenida Presidente Kennedy' },
+            place: { name: 'São José' }
+        },
+        coordinates: { latitude: -27.60, longitude: -48.61, accuracy: 'point' },
+        match_code: { address_number: 'matched', confidence: 'exact' }
+    };
+    assert.equal(selecionarImovelMapbox(endereco, [{ properties: imovel }])?.aproximado, false);
+    assert.equal(selecionarImovelMapbox(endereco, [{
+        properties: { ...imovel, context: { ...imovel.context, place: { name: 'Palhoça' } } }
+    }]), null);
+    assert.equal(selecionarImovelMapbox(endereco, [{
+        properties: { ...imovel, coordinates: { ...imovel.coordinates, accuracy: 'interpolated' } }
+    }]), null);
+});
+
+test('Google devolve só o endereço escrito quando o imóvel é confirmado', () => {
+    const resultado = {
+        formatted_address: 'Rua Veneza, 390, Palhoça - SC, Brasil',
+        geometry: { location_type: 'ROOFTOP', location: { lat: -27.65, lng: -48.66 } },
+        address_components: [
+            { types: ['country'], short_name: 'BR' },
+            { types: ['administrative_area_level_1'], short_name: 'SC' },
+            { types: ['administrative_area_level_2'], long_name: 'Palhoça' },
+            { types: ['route'], long_name: 'Rua Veneza' },
+            { types: ['street_number'], long_name: '390' }
+        ]
+    };
+    assert.equal(selecionarEnderecoGoogle(pedido, [resultado]), resultado.formatted_address);
+    assert.equal(selecionarEnderecoGoogle(pedido, [{ ...resultado, partial_match: true }]), null);
 });
 
 test('busca ignora o ponto incorreto e encontra o imóvel solicitado', async () => {

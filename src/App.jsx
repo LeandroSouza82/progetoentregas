@@ -295,13 +295,23 @@ function App() {
     // Rotas enviadas ficam salvas no banco (tabela `rotas`), então aparecem em
     // qualquer computador: o gestor pode mandar ao WhatsApp depois do envio.
     const [rotasEnviadas, setRotasEnviadas] = useState([]);
+    const [historicoMotoristaId, setHistoricoMotoristaId] = useState(null);
+    const [mostrarRotasAnteriores, setMostrarRotasAnteriores] = useState(false);
     const carregarRotasEnviadas = useCallback(async () => {
         try {
-            const { data, error } = await supabase
+            let { data, error } = await supabase
                 .from('rotas')
-                .select('id, motorista_id, entregas, created_at')
+                .select('id, motorista_id, motorista_nome, entregas, entregas_ids, created_at')
                 .order('created_at', { ascending: false })
-                .limit(5);
+                .limit(100);
+            if (error) {
+                // coluna motorista_nome ainda não criada no banco: carrega sem ela
+                ({ data, error } = await supabase
+                    .from('rotas')
+                    .select('id, motorista_id, entregas, entregas_ids, created_at')
+                    .order('created_at', { ascending: false })
+                    .limit(100));
+            }
             if (error) throw error;
             setRotasEnviadas(Array.isArray(data) ? data : []);
         } catch (e) { console.warn('Não foi possível carregar as rotas enviadas', e); }
@@ -2991,6 +3001,7 @@ function App() {
     };
 
     const handleEnviarRota = async () => {
+        if (isSending) return;
         setIsSending(true);
         try {
             if (!rotaPronta || !motoristaSelecionadoId) {
@@ -3057,14 +3068,38 @@ function App() {
                 const porId = new Map(fonte.filter(Boolean).map(p => [p.id, p]));
                 const itens = idsParaAtualizar.map(id => porId.get(id)).filter(Boolean)
                     .map(p => ({ id: p.id, cliente: p.cliente, tipo: p.tipo, endereco: p.endereco, obs: p.obs || p.observacoes || '' }));
-                const { error: erroRota } = await supabase.from('rotas').insert([{
-                    motorista_id: motoristaUUID,
-                    entregas_ids: idsParaAtualizar,
-                    entregas: itens,
-                    status: 'enviada',
-                    created_at: new Date().toISOString()
-                }]);
-                if (erroRota) throw erroRota;
+                // Anti-duplicidade: mesma rota (mesmas paradas, mesma ordem) do mesmo
+                // motorista nos últimos 5 minutos não é gravada de novo.
+                const limite = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+                const { data: recentes } = await supabase
+                    .from('rotas')
+                    .select('id, motorista_id, entregas, entregas_ids, created_at')
+                    .eq('motorista_id', motoristaUUID)
+                    .gte('created_at', limite)
+                    .order('created_at', { ascending: false });
+                const mesmaOrdem = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length
+                    && a.every((v, i) => String(v) === String(b[i]));
+                const existente = (recentes || []).find(r => mesmaOrdem(r.entregas_ids, idsParaAtualizar));
+                if (existente) {
+                    enviarRotaWhatsApp(existente);
+                } else {
+                    const nomeMotorista = ((frota || []).find(m => String(m.id) === motoristaUUID) || {}).nome || null;
+                    const registro = {
+                        motorista_id: motoristaUUID,
+                        motorista_nome: nomeMotorista,
+                        entregas_ids: idsParaAtualizar,
+                        entregas: itens,
+                        status: 'enviada',
+                        created_at: new Date().toISOString()
+                    };
+                    let { error: erroRota } = await supabase.from('rotas').insert([registro]);
+                    if (erroRota) {
+                        // coluna motorista_nome ainda não criada no banco: grava sem ela
+                        const { motorista_nome, ...semNome } = registro;
+                        ({ error: erroRota } = await supabase.from('rotas').insert([semNome]));
+                    }
+                    if (erroRota) throw erroRota;
+                }
                 carregarRotasEnviadas();
             } catch (e) { console.warn('Não foi possível guardar a rota enviada', e); }
 
@@ -3778,7 +3813,7 @@ function App() {
                                     </button>
 
                                     <button
-                                        disabled={!(podeEnviar && rotaPronta && motoristaSelecionadoId)}
+                                        disabled={isSending || !(podeEnviar && rotaPronta && motoristaSelecionadoId)}
                                         onClick={(e) => { handleEnviarRota(e); }}
                                         style={{
                                             backgroundColor: (podeEnviar && rotaPronta && motoristaSelecionadoId) ? '#16a34a' : '#4b5563',
@@ -3794,7 +3829,7 @@ function App() {
                                             boxShadow: '0 4px 12px rgba(0,0,0,0.2)'
                                         }}
                                     >
-                                        {isSending ? "ENVIANDO..." : "ENVIAR ROTA"}
+                                        {isSending ? "ENVIANDO…" : "ENVIAR ROTA"}
                                     </button>
                                 </div>
 
@@ -3803,33 +3838,79 @@ function App() {
                         </div>
                         {/* --- FIM DO CABEÇALHO --- */}
                         {/* ROTAS ENVIADAS: salvas no banco, disponíveis em qualquer computador */}
-                        {rotasEnviadas.length > 0 && (
-                            <div style={{ border: `1px solid ${theme.border || 'rgba(127,127,127,0.25)'}`, borderRadius: '10px', padding: '12px 14px', marginBottom: '16px' }}>
-                                <div style={{ fontWeight: 700, fontSize: '14px', marginBottom: '8px', color: theme.textMain }}>Rotas enviadas</div>
-                                {rotasEnviadas.map((rota, idx) => {
-                                    const qtd = Array.isArray(rota.entregas) ? rota.entregas.length : 0;
-                                    const mot = (frota || []).find(m => String(m.id) === String(rota.motorista_id));
-                                    const quando = rota.created_at
-                                        ? new Date(rota.created_at).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
-                                        : '';
-                                    return (
-                                        <div key={rota.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', padding: '6px 0', borderTop: idx ? `1px solid ${theme.border || 'rgba(127,127,127,0.15)'}` : 'none' }}>
-                                            <span style={{ fontSize: '13px', color: idx ? theme.textLight : theme.textMain, fontWeight: idx ? 400 : 600 }}>
-                                                {idx === 0 ? 'Última: ' : ''}{(mot && mot.nome) || 'Motorista'} · {qtd} {qtd === 1 ? 'parada' : 'paradas'}{quando ? ' · ' + quando : ''}
-                                            </span>
-                                            <button
-                                                type="button"
-                                                disabled={!qtd}
-                                                onClick={() => enviarRotaWhatsApp(rota)}
-                                                style={{ background: '#16a34a', color: '#fff', border: 'none', borderRadius: '8px', padding: idx ? '6px 12px' : '10px 18px', fontWeight: 700, fontSize: idx ? '12px' : '14px', cursor: 'pointer' }}
-                                            >
-                                                📲 Enviar no WhatsApp
-                                            </button>
-                                        </div>
-                                    );
-                                })}
-                            </div>
-                        )}
+                        {(() => {
+                            // Rotas do motorista selecionado, sem envios repetidos
+                            // (mesmas paradas na mesma ordem contam uma vez só).
+                            const vistas = new Set();
+                            const rotasDoMotorista = motoristaSelecionadoId
+                                ? rotasEnviadas
+                                    .filter(r => String(r.motorista_id) === String(motoristaSelecionadoId))
+                                    .filter(r => {
+                                        const k = Array.isArray(r.entregas_ids) ? r.entregas_ids.join(',') : String(r.id);
+                                        if (vistas.has(k)) return false;
+                                        vistas.add(k);
+                                        return true;
+                                    })
+                                : [];
+                            if (rotasDoMotorista.length === 0) return null;
+                            const rota = rotasDoMotorista[0];
+                            const listaAnteriores = rotasDoMotorista.slice(1);
+                            const anteriores = listaAnteriores.length;
+                            const fmtQuando = (iso) => iso
+                                ? new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+                                : '';
+                            const qtd = Array.isArray(rota.entregas) ? rota.entregas.length : 0;
+                            const mot = (frota || []).find(m => String(m.id) === String(rota.motorista_id));
+                            const nomeMotorista = rota.motorista_nome || (mot && mot.nome) || 'Motorista';
+                            const quando = rota.created_at
+                                ? new Date(rota.created_at).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+                                : '';
+                            return (
+                                <div style={{ border: `1px solid ${theme.border || 'rgba(127,127,127,0.25)'}`, borderRadius: '10px', padding: '12px 14px', marginBottom: '16px' }}>
+                                    <div style={{ fontWeight: 700, fontSize: '14px', marginBottom: '8px', color: theme.textMain }}>Rotas enviadas</div>
+                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', padding: '6px 0' }}>
+                                        <span style={{ fontSize: '13px', color: theme.textMain, fontWeight: 600 }}>
+                                            Última: {nomeMotorista} · {qtd} {qtd === 1 ? 'parada' : 'paradas'}{quando ? ' · ' + quando : ''}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            disabled={!qtd}
+                                            onClick={() => enviarRotaWhatsApp(rota)}
+                                            style={{ background: '#16a34a', color: '#fff', border: 'none', borderRadius: '8px', padding: '10px 18px', fontWeight: 700, fontSize: '14px', cursor: 'pointer' }}
+                                        >
+                                            📲 Enviar no WhatsApp
+                                        </button>
+                                    </div>
+                                    {mostrarRotasAnteriores && listaAnteriores.map(r => {
+                                        const n = Array.isArray(r.entregas) ? r.entregas.length : 0;
+                                        return (
+                                            <div key={r.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', padding: '6px 0', borderTop: `1px solid ${theme.border || 'rgba(127,127,127,0.15)'}` }}>
+                                                <span style={{ fontSize: '13px', color: theme.textLight }}>
+                                                    {nomeMotorista} · {n} {n === 1 ? 'parada' : 'paradas'}{r.created_at ? ' · ' + fmtQuando(r.created_at) : ''}
+                                                </span>
+                                                <button
+                                                    type="button"
+                                                    disabled={!n}
+                                                    onClick={() => enviarRotaWhatsApp(r)}
+                                                    style={{ background: '#16a34a', color: '#fff', border: 'none', borderRadius: '8px', padding: '6px 12px', fontWeight: 700, fontSize: '12px', cursor: 'pointer' }}
+                                                >
+                                                    📲 Enviar no WhatsApp
+                                                </button>
+                                            </div>
+                                        );
+                                    })}
+                                    {anteriores > 0 && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setMostrarRotasAnteriores(v => !v)}
+                                            style={{ background: 'none', border: 'none', padding: 0, marginTop: '4px', fontSize: '12px', color: theme.textLight, textDecoration: 'underline', cursor: 'pointer' }}
+                                        >
+                                            {mostrarRotasAnteriores ? 'Ocultar anteriores' : `Ver anteriores (${anteriores})`}
+                                        </button>
+                                    )}
+                                </div>
+                            );
+                        })()}
                         {/* BOTÃO COPIAR TUDO */}
                         {pedidosPendentes && pedidosPendentes.length > 0 && (
                             <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '16px', position: 'relative' }}>
@@ -4304,7 +4385,12 @@ function App() {
 
                 {/* HISTÓRICO DE ENTREGAS */}
                 {abaAtiva === 'Histórico' && (
-                    <HistoricoEntregas theme={theme} />
+                    <HistoricoEntregas
+                        theme={theme}
+                        motoristaId={historicoMotoristaId}
+                        motoristaNome={((frota || []).find(m => String(m.id) === String(historicoMotoristaId)) || {}).nome}
+                        onLimparMotorista={() => setHistoricoMotoristaId(null)}
+                    />
                 )}
             </main>
 
