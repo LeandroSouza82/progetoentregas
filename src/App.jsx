@@ -312,7 +312,7 @@ function App() {
         if (!itens.length) return;
         const texto = itens.map((p, i) => formatarCardWhatsApp(p, i + 1)).join('\n\n');
         navigator.clipboard.writeText(texto).catch(() => { });
-        window.open('https://wa.me/?text=' + encodeURIComponent(texto), '_blank', 'noopener');
+        window.open('https://api.whatsapp.com/send?text=' + encodeURIComponent(texto), '_blank', 'noopener');
     };
     // compat shim: estado para seleções de vagas (se o projeto usar esse nome em outros trechos)
     const [vagasSelecionadas, setVagasSelecionadas] = useState([]);
@@ -3852,7 +3852,7 @@ function App() {
                                             p, Number(p.ordem_logistica) > 0 ? Number(p.ordem_logistica) : i + 1));
                                         const texto = blocos.join('\n\n');
                                         navigator.clipboard.writeText(texto).catch(() => { });
-                                        window.open('https://wa.me/?text=' + encodeURIComponent(texto), '_blank', 'noopener');
+                                        window.open('https://api.whatsapp.com/send?text=' + encodeURIComponent(texto), '_blank', 'noopener');
                                         setToastCopiarTudo(true);
                                         setTimeout(() => setToastCopiarTudo(false), 2500);
                                     }}
@@ -3932,7 +3932,7 @@ function App() {
                                                         onClick={() => {
                                                             const texto = formatarCardWhatsApp(p, numeroVisual);
                                                             navigator.clipboard.writeText(texto).catch(() => { });
-                                                            window.open('https://wa.me/?text=' + encodeURIComponent(texto), '_blank', 'noopener');
+                                                            window.open('https://api.whatsapp.com/send?text=' + encodeURIComponent(texto), '_blank', 'noopener');
                                                             setCardCopiado(p.id);
                                                             setTimeout(() => setCardCopiado(null), 2000);
                                                         }}
