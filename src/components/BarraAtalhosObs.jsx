@@ -17,6 +17,7 @@ const OPCOES_OUTROS = [
     'Contrato / Documentos para Assinar',
     'Chaves / Controle / Tag',
     'Encomenda / Correios',
+    'Brindes',
     'Material de Limpeza / Manutenção'
 ];
 
