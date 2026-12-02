@@ -26,6 +26,10 @@ VITE_SUPABASE_URL=https://seu-projeto.supabase.co
 VITE_SUPABASE_ANON_KEY=sua-chave-anonima-aqui
 ```
 
+Para localizar imóveis e salvar os pontos no cadastro, configure `VITE_MAPBOX_ACCESS_TOKEN` com acesso à geocodificação permanente do Mapbox. A busca usa rua, número, município e CEP quando informado.
+
+A variável opcional `VITE_GOOGLE_MAPS_API_KEY` habilita a conferência durante a digitação. Use uma chave de navegador restrita aos domínios do painel, com Maps JavaScript API e Geocoding API habilitadas. O endereço retornado aparece como referência textual, sem gravar coordenadas do Google no cadastro. O link “Conferir no Google Maps” funciona sem essa configuração.
+
 ### 2. Obter as Credenciais do Supabase
 
 1. Acesse: https://supabase.com/dashboard

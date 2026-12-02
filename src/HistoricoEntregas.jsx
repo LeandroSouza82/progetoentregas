@@ -2,11 +2,11 @@ import React, { useState, useEffect } from 'react';
 import { HistoricoService } from './HistoricoService';
 import HistoricoCard from './HistoricoCard';
 
-const HistoricoEntregas = ({ theme }) => {
+const HistoricoEntregas = ({ theme, motoristaId = null, motoristaNome = '', onLimparMotorista }) => {
     const [historico, setHistorico] = useState(null);
     const [loading, setLoading] = useState(true);
     // Inicializa com a data de hoje no formato YYYY-MM-DD
-    const [filtroData, setFiltroData] = useState(new Date().toISOString().split('T')[0]);
+    const [filtroData, setFiltroData] = useState(() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; });
     const [filtroTipo, setFiltroTipo] = useState('Todos');
     const [buscaCliente, setBuscaCliente] = useState('');
     const [erro, setErro] = useState(null);
@@ -20,9 +20,9 @@ const HistoricoEntregas = ({ theme }) => {
                 const termo = buscaCliente.trim();
                 let data = [];
                 if (termo) {
-                    data = await HistoricoService.fetchHistorico(null, termo);
+                    data = await HistoricoService.fetchHistorico(null, termo, motoristaId);
                 } else {
-                    data = await HistoricoService.fetchHistorico(filtroData, null);
+                    data = await HistoricoService.fetchHistorico(filtroData, null, motoristaId);
                 }
                 setHistorico(data);
                 setErro(null);
@@ -38,7 +38,7 @@ const HistoricoEntregas = ({ theme }) => {
         }, 500); // 500ms debounce
 
         return () => clearTimeout(debounceTimer);
-    }, [filtroData, buscaCliente]);
+    }, [filtroData, buscaCliente, motoristaId]);
 
     // ── FUNÇÕES UTILITÁRIAS MANTIDAS PARA O RELATÓRIO DO DIA ──
     const PALAVRAS_FALHA = ['fechado', 'não localizado', 'nao localizado', 'ausente', 'recusou', 'risco', 'outro motivo', 'mudou', 'desconhecido', 'não atende', 'nao atende', 'endereço errado', 'endereco errado'];
@@ -177,6 +177,15 @@ const HistoricoEntregas = ({ theme }) => {
                     <div>
                         <h2 style={{ fontSize: '26px', fontWeight: 900, margin: 0, letterSpacing: '-0.5px' }}>Histórico de Atividades</h2>
                         <p style={{ margin: '4px 0 0 0', color: '#64748b', fontSize: '14px' }}>Consulta de entregas concluídas e arquivadas</p>
+                        {motoristaId && (
+                            <button
+                                type="button"
+                                onClick={() => onLimparMotorista && onLimparMotorista()}
+                                style={{ background: 'none', border: 'none', padding: 0, marginTop: '4px', color: '#94a3b8', fontSize: '12px', textDecoration: 'underline', cursor: 'pointer' }}
+                            >
+                                Motorista: {motoristaNome || 'selecionado'} ✕ (limpar filtro)
+                            </button>
+                        )}
                     </div>
 
                     {/* SELETOR DE CATEGORIA (DROPDOWN) */}
