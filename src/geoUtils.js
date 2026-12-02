@@ -17,7 +17,7 @@ export const mapboxTokenBloqueado = () => mapboxTokenStatusFalha !== null;
 export const registrarFalhaTokenMapbox = (status) => {
     if (mapboxTokenStatusFalha !== null) return;
     mapboxTokenStatusFalha = status;
-    console.error(`❌ [GEO Mapbox] Token recusado (HTTP ${status}). Verifique VITE_MAPBOX_ACCESS_TOKEN (token válido, permissão de geocodificação permanente e URLs permitidas). ` +
+    console.error(`❌ [GEO Mapbox] Token recusado (HTTP ${status}). Verifique VITE_MAPBOX_ACCESS_TOKEN (token válido, escopo de geocodificação e URLs permitidas). ` +
         'Seguindo apenas com OpenStreetMap/Nominatim nesta sessão.');
 };
 
@@ -130,12 +130,17 @@ export const detectarCidadeGrandeFlorianopolis = (endereco) => {
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '');
 
-    if (norm.includes('florianopolis') || norm.includes('fpolis') || norm.includes('floripa')) return 'Florianópolis';
-    if (norm.includes('sao jose')) return 'São José';
-    if (norm.includes('biguacu')) return 'Biguaçu';
-    if (norm.includes('santo amaro')) return 'Santo Amaro da Imperatriz';
-    if (norm.includes('governador celso ramos') || norm.includes('gov celso ramos')) return 'Governador Celso Ramos';
-    if (norm.includes('palhoca')) return 'Palhoça';
+    const cidades = {
+        florianopolis: 'Florianópolis', fpolis: 'Florianópolis', floripa: 'Florianópolis',
+        'sao jose': 'São José', biguacu: 'Biguaçu', palhoca: 'Palhoça',
+        'santo amaro da imperatriz': 'Santo Amaro da Imperatriz', 'santo amaro': 'Santo Amaro da Imperatriz',
+        'governador celso ramos': 'Governador Celso Ramos', 'gov celso ramos': 'Governador Celso Ramos',
+        'sao pedro de alcantara': 'São Pedro de Alcântara', 'antonio carlos': 'Antônio Carlos',
+        'aguas mornas': 'Águas Mornas', 'paulo lopes': 'Paulo Lopes'
+    };
+    const nomes = new RegExp('\\b(' + Object.keys(cidades).join('|') + ')\\b', 'g');
+    const explicita = Array.from(norm.matchAll(nomes)).at(-1);
+    if (explicita) return cidades[explicita[0]];
 
     // Inferência por bairros conhecidos quando o nome da cidade foi omitido
     if (/\b(campinas|kobrasol|barreiros|forquilhinha|forquilhinhas|serraria|praia comprida|roçado|rocado|fazenda santo antonio|ipiranga|areias)\b/.test(norm)) {
@@ -170,10 +175,14 @@ export const resultadoPertenceACidade = (textoResultado, cidadeEsperada) => {
     return alvo.includes(normalizarTextoGeo(cidadeEsperada));
 };
 
-// Grafias da mesma rua registradas no cadastro do cliente e no OpenStreetMap.
+// Grafias de logradouros encontradas no cadastro de entregas.
 const padronizarLogradouro = (rua, cidade) => {
-    if (cidade === 'Palhoça' && normalizarTextoGeo(rua) === 'rua najla carone guedert') {
+    const nome = normalizarTextoGeo(expandirAbreviacoesEndereco(rua));
+    if (cidade === 'Palhoça' && nome === 'rua najla carone guedert') {
         return 'Rua Najla Carone Goedert';
+    }
+    if (cidade === 'São José' && nome === 'avenida presidente kenedy') {
+        return 'Avenida Presidente Kennedy';
     }
     return rua;
 };
@@ -227,7 +236,8 @@ export const extrairComponentesEndereco = (enderecoBruto) => {
         })
         .find(parte => parte && !/\d/.test(parte)) || '';
 
-    return { rua, numero, bairro, cidade, baseSemSufixo };
+    const cep = String(enderecoBruto || '').match(/\b(\d{5}-?\d{3})\b/)?.[1].replace('-', '') || '';
+    return { rua, numero, bairro, cidade, cep, baseSemSufixo };
 };
 
 /**
@@ -240,7 +250,8 @@ export const extrairComponentesEndereco = (enderecoBruto) => {
 export const diagnosticarCorrespondenciaEndereco = (endereco, textoResultado, detalhes = {}, opcoes = {}) => {
     const { exigirNumero = true, exigirNumeroEstruturado = false } = opcoes;
     const det = (detalhes && typeof detalhes === 'object') ? detalhes : {};
-    const { rua, numero, cidade } = extrairComponentesEndereco(endereco);
+    const { rua, numero, cidade, cep } = extrairComponentesEndereco(endereco);
+    if (cep && det.postcode && String(det.postcode).replace(/\D/g, '') !== cep) return 'CEP diferente';
     const cidadeResultado = det.city || det.town || det.municipality || det.village;
     if (cidadeResultado
         ? normalizarTextoGeo(cidadeResultado) !== normalizarTextoGeo(cidade)
@@ -1208,20 +1219,60 @@ export const coordenadasNaRegiaoDeEntregas = (lat, lng) =>
 const enderecosEmBusca = new Map();
 const precisaoMapboxValida = new Set(['rooftop', 'parcel', 'point']);
 
+export function selecionarImovelMapbox(endereco, features) {
+    const candidatos = [];
+    for (const feature of features) {
+        const dados = feature.properties || {};
+        const { address, street, place, locality, postcode } = dados.context || {};
+        const { latitude, longitude, accuracy, routable_points } = dados.coordinates || {};
+        const match = dados.match_code || {};
+        if (dados.feature_type !== 'address' || !precisaoMapboxValida.has(accuracy) ||
+            ['plausible', 'unmatched'].includes(match.address_number) ||
+            match.confidence === 'low' ||
+            !coordenadasNaRegiaoDeEntregas(latitude, longitude) ||
+            !resultadoCorrespondeAoEndereco(endereco, dados.full_address, {
+                house_number: address?.address_number,
+                road: street?.name || address?.street_name,
+                city: place?.name || locality?.name,
+                postcode: postcode?.name
+            }, { exigirNumeroEstruturado: true })) continue;
+
+        const entradas = (routable_points || []).filter(p =>
+            p.name === 'entrance' && coordenadasNaRegiaoDeEntregas(p.latitude, p.longitude));
+        const entrada = entradas.length === 1 ? entradas[0] : null;
+        const ponto = {
+            lat: Number(entrada?.latitude ?? latitude),
+            lng: Number(entrada?.longitude ?? longitude),
+            display_name: dados.full_address,
+            source: 'mapbox',
+            entrada: Boolean(entrada),
+            aproximado: false
+        };
+        const prioridade = entrada ? 4 : { rooftop: 3, parcel: 2, point: 1 }[accuracy];
+        candidatos.push({ ponto, prioridade });
+    }
+    candidatos.sort((a, b) => b.prioridade - a.prioridade);
+    const melhor = candidatos[0];
+    if (melhor && candidatos.some(({ ponto }) =>
+        haversineDistance(melhor.ponto.lat, melhor.ponto.lng, ponto.lat, ponto.lng) > 0.1)) return null;
+    return melhor?.ponto || null;
+}
+
 async function consultarImovelMapbox(endereco, consulta) {
     const token = getMapboxToken();
     if (!token || mapboxTokenBloqueado()) return null;
 
     const url = new URL('https://api.mapbox.com/search/geocode/v6/forward');
     url.search = new URLSearchParams({
-        q: consulta,
+        ...consulta,
         access_token: token,
         country: 'br',
         bbox: '-48.98,-27.90,-48.30,-27.35',
         types: 'address',
         language: 'pt',
         autocomplete: 'false',
-        permanent: 'true',
+        permanent: 'false',
+        entrances: 'true',
         limit: '5'
     });
 
@@ -1231,39 +1282,29 @@ async function consultarImovelMapbox(endereco, consulta) {
         if (!response.ok) return null;
 
         const { features = [] } = await response.json();
-        const melhor = features.find(feature => {
-            const dados = feature.properties || {};
-            const { address, street, place, locality } = dados.context || {};
-            const { latitude, longitude, accuracy } = dados.coordinates || {};
-            return dados.feature_type === 'address' &&
-                precisaoMapboxValida.has(accuracy) &&
-                coordenadasNaRegiaoDeEntregas(latitude, longitude) &&
-                resultadoCorrespondeAoEndereco(endereco, dados.full_address, {
-                    house_number: address?.address_number,
-                    road: street?.name || address?.street_name,
-                    city: place?.name || locality?.name
-                }, { exigirNumeroEstruturado: true });
-        });
-        if (!melhor) return null;
-
-        const dados = melhor.properties;
-        return {
-            lat: dados.coordinates.latitude,
-            lng: dados.coordinates.longitude,
-            display_name: dados.full_address,
-            context: dados.context,
-            source: 'mapbox',
-            aproximado: false
-        };
+        return selecionarImovelMapbox(endereco, features);
     } catch (error) {
         console.warn('Falha ao buscar imóvel no Mapbox', error);
         return null;
     }
 }
 
-async function localizarEndereco(endereco, incluirReferencia) {
-    const { rua, numero, bairro, cidade } = extrairComponentesEndereco(endereco);
+async function localizarEndereco(endereco, incluirReferencia, somenteMapbox) {
+    const { rua, numero, bairro, cidade, cep } = extrairComponentesEndereco(endereco);
     if (!rua || (!numero && !incluirReferencia)) return null;
+
+    if (numero) {
+        const estruturado = await consultarImovelMapbox(endereco, {
+            street: rua, address_number: numero, place: cidade,
+            region: 'Santa Catarina', ...(cep && { postcode: cep })
+        });
+        if (estruturado) return estruturado;
+        const texto = await consultarImovelMapbox(endereco, {
+            q: [rua + ' ' + numero, bairro, cidade, 'Santa Catarina', cep].filter(Boolean).join(', ')
+        });
+        if (texto) return texto;
+    }
+    if (somenteMapbox) return null;
 
     let referencia = null;
     const conferirResultados = (resultados) => {
@@ -1293,11 +1334,8 @@ async function localizarEndereco(endereco, incluirReferencia) {
             [rua + ' ' + numero, bairro, cidade, 'Santa Catarina, Brasil'].filter(Boolean).join(', '),
             [rua + ' ' + numero, cidade, 'Santa Catarina, Brasil'].join(', ')
         ];
-        const [mapbox, livre] = await Promise.all([
-            consultarImovelMapbox(endereco, consultas[1]),
-            consultarEnderecoNominatim({ q: consultas[0] }).then(conferirResultados)
-        ]);
-        if (mapbox || livre) return mapbox || livre;
+        const livre = conferirResultados(await consultarEnderecoNominatim({ q: consultas[0] }));
+        if (livre) return livre;
 
         if (consultas[0] !== consultas[1]) {
             const semBairro = conferirResultados(await consultarEnderecoNominatim({ q: consultas[1] }));
@@ -1319,13 +1357,13 @@ async function localizarEndereco(endereco, incluirReferencia) {
     return referencia;
 }
 
-export const buscarCoordenadasMelhoradas = (endereco, { incluirReferencia = false } = {}) => {
+export const buscarCoordenadasMelhoradas = (endereco, { incluirReferencia = false, somenteMapbox = false } = {}) => {
     const texto = String(endereco || '').trim();
     if (!texto) return Promise.resolve(null);
 
-    const chave = JSON.stringify([normalizarTextoGeo(texto), incluirReferencia]);
+    const chave = JSON.stringify([normalizarTextoGeo(texto), incluirReferencia, somenteMapbox]);
     if (!enderecosEmBusca.has(chave)) {
-        const busca = localizarEndereco(texto, incluirReferencia).finally(() => enderecosEmBusca.delete(chave));
+        const busca = localizarEndereco(texto, incluirReferencia, somenteMapbox).finally(() => enderecosEmBusca.delete(chave));
         enderecosEmBusca.set(chave, busca);
     }
     return enderecosEmBusca.get(chave);

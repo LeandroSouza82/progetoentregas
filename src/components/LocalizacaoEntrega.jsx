@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MapContainer, Marker, TileLayer, useMap, useMapEvents } from 'react-leaflet';
 import createCustomPinIcon from '../CustomPin.jsx';
 import { coordenadasNaRegiaoDeEntregas } from '../geoUtils.js';
+import { linkConferenciaGoogle } from '../services/googleAddressLookup.js';
 
 const icone = createCustomPinIcon();
 const centroPadrao = [-27.645, -48.648];
@@ -9,12 +10,12 @@ const centroPadrao = [-27.645, -48.648];
 function SelecaoNoMapa({ referencia, onSelecionar }) {
     const mapa = useMap();
     useEffect(() => {
-        const frame = requestAnimationFrame(() => mapa.invalidateSize());
+        const frame = requestAnimationFrame(() => mapa.invalidateSize({ pan: false }));
         return () => cancelAnimationFrame(frame);
     }, [mapa]);
     useMapEvents({ click: ({ latlng }) => onSelecionar(latlng) });
     useEffect(() => {
-        if (referencia) mapa.setView([referencia.lat, referencia.lng], 18);
+        if (referencia) mapa.setView([referencia.lat, referencia.lng], 18, { animate: false });
     }, [mapa, referencia]);
     return null;
 }
@@ -39,8 +40,16 @@ export default function LocalizacaoEntrega({ entrega, onBuscar, onSalvar, onFech
         try {
             const resultado = await onBuscar(entrega.endereco);
             setReferencia(resultado);
-            setPonto(resultado && !resultado.aproximado ? resultado : null);
-            if (resultado?.aproximado) setMensagem('Rua localizada. Marque no mapa a entrada do imóvel.');
+            if (resultado?.confirmado) {
+                setPonto(resultado);
+                setMensagem('Localização confirmada e salva.');
+            } else if (resultado && !resultado.aproximado) {
+                setPonto(resultado);
+                setMensagem('Ponto encontrado. Confira e ajuste manualmente para confirmar.');
+            }
+            if (resultado?.aproximado) setMensagem(resultado.source === 'historico'
+                ? 'Referência de uma entrega anterior. Marque no mapa a entrada do imóvel.'
+                : 'Rua localizada. Marque no mapa a entrada do imóvel.');
             if (!resultado) setMensagem('Imóvel não localizado na busca. Você pode marcar a entrada no mapa.');
         } catch {
             setMensagem('A busca falhou. Tente novamente ou marque a entrada no mapa.');
@@ -83,8 +92,10 @@ export default function LocalizacaoEntrega({ entrega, onBuscar, onSalvar, onFech
             style={{ width: 'min(680px, 92vw)', maxHeight: '92dvh', boxSizing: 'border-box', border: 0, borderRadius: 12, padding: 20, background: theme.card, color: theme.textMain }}
         >
             <h2 id="titulo-localizacao-entrega" style={{ margin: '0 0 8px' }}>Localização da entrega</h2>
-            <p>{entrega.endereco}</p>
-            <p>Clique no mapa para marcar a entrada do imóvel.</p>
+            <p>{entrega.endereco} · <a href={linkConferenciaGoogle(entrega.endereco)} target="_blank" rel="noreferrer" style={{ color: 'inherit' }}>Conferir no Google Maps</a></p>
+            <p>{temPonto && !entrega.localizacaoAproximada
+                ? 'Localização salva. Clique no mapa para ajustar o ponto.'
+                : 'Localização aproximada (não salva). Clique no mapa para marcar o ponto confirmado.'}</p>
             <MapContainer
                 center={temPonto ? [entrega.lat, entrega.lng] : centroPadrao}
                 zoom={temPonto ? 18 : 13}
@@ -96,7 +107,7 @@ export default function LocalizacaoEntrega({ entrega, onBuscar, onSalvar, onFech
                     maxZoom={19}
                 />
                 <SelecaoNoMapa referencia={referencia} onSelecionar={selecionar} />
-                {pontoVisivel && <Marker position={[pontoVisivel.lat, pontoVisivel.lng]} icon={icone} title={referencia?.aproximado && !ponto ? 'Referência da rua' : 'Localização da entrega'} />}
+                {pontoVisivel && <Marker position={[pontoVisivel.lat, pontoVisivel.lng]} icon={icone} title={referencia?.aproximado && !ponto ? 'Referência aproximada' : 'Localização da entrega'} />}
             </MapContainer>
             <p role="status" style={{ minHeight: '1.2em' }}>{mensagem}</p>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'flex-end' }}>

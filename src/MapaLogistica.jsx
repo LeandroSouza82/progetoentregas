@@ -331,9 +331,9 @@ function MapaLogistica({ entregas = [], frota = [], height = 500, mobile = false
             const combined = [
                 ...frotaMarkers.map(p => ({ lat: p.lat, lng: p.lng })),
                 ...entregaMarkers.map(p => ({ lat: p.lat, lng: p.lng }))
-            ].filter(pt => pt && Number.isFinite(Number(pt.lat)) && Number.isFinite(Number(pt.lng)));
+            ].filter(pt => pt && isValidSC(pt.lat, pt.lng));
             if (!combined || combined.length === 0) {
-                try { inst.setView([-27.5969, -48.5495], 12); } catch (e) { }
+                try { inst.setView([-27.5969, -48.5495], 12, { animate: false }); } catch (e) { }
                 return;
             }
             try {
@@ -365,7 +365,7 @@ function MapaLogistica({ entregas = [], frota = [], height = 500, mobile = false
             if (!mapRef.current) return;
             if (clearMap) {
                 // Force a clean view centered on Santa Catarina default (frontend-only cleanup)
-                try { mapRef.current.setView([defaultCenter.lat, defaultCenter.lng], 12); } catch (e) { }
+                try { mapRef.current.setView([defaultCenter.lat, defaultCenter.lng], 12, { animate: false }); } catch (e) { }
             }
         } catch (e) { /* ignore */ }
     }, [clearMap, frotaMarkers]);
@@ -401,9 +401,9 @@ function MapaLogistica({ entregas = [], frota = [], height = 500, mobile = false
             const points = [
                 ...frotaMarkers.map(p => ({ lat: p.lat, lng: p.lng })),
                 ...entregaMarkers.map(p => ({ lat: p.lat, lng: p.lng }))
-            ].filter(pt => pt && Number.isFinite(Number(pt.lat)) && Number.isFinite(Number(pt.lng)));
+            ].filter(pt => pt && isValidSC(pt.lat, pt.lng));
             if (!points || points.length === 0) {
-                try { inst.setView([defaultCenter.lat, defaultCenter.lng], 12); } catch (e) { }
+                try { inst.setView([defaultCenter.lat, defaultCenter.lng], 12, { animate: false }); } catch (e) { }
                 return;
             }
             try {
