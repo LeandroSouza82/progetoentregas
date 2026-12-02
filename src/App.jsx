@@ -3,10 +3,12 @@ import HistoricoEntregas from './HistoricoEntregas';
 import supabase, { subscribeToTable } from './supabaseClient';
 import polyline from 'polyline';
 import MapaLogistica from './MapaLogistica';
-import { nearestNeighborRoute, getRouteGeometry, obterCoordenadasSeguras, montarQueryMapbox, buscarCoordenadas } from './geoUtils';
+import { nearestNeighborRoute, getRouteGeometry, coordenadasNaRegiaoDeEntregas } from './geoUtils';
 import ErrorBoundary from './ErrorBoundary.jsx';
 import BarraAtalhosObs from './components/BarraAtalhosObs.jsx';
 import SeletorTipoCard from './components/SeletorTipoCard.jsx';
+import ConferenciaEndereco from './components/ConferenciaEndereco.jsx';
+import { localizarDestino, recuperarCoordenadasEntregas, salvarCoordenadasEntrega } from './services/deliveryLocation.js';
 import { calcularRotaCompletaOSRM, obterOrigemMotorista, ordenarParadasRota, gerarChaveRota } from './services/routeService.js';
 
 // Safety: enable Supabase-backed flows during local debugging
@@ -144,31 +146,55 @@ async function otimizarRotaComGoogle(pontoPartida, listaEntregas, motoristaId = 
     return remaining;
 }
 
-const getColetaAtual = () => new Promise((resolve) => {
-    if (!navigator.geolocation) return resolve({ lat: null, lng: null });
-    navigator.geolocation.getCurrentPosition(
-        (pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
-        (err) => resolve({ lat: null, lng: null }),
-        { enableHighAccuracy: true, timeout: 5000 }
-    );
-});
-
-const obterGpsDespacho = () => new Promise((resolve) => {
-    if (!navigator.geolocation) return resolve({ lat: null, lng: null });
+// GPS do gestor: posição recente em cache (o PC não se move entre cliques).
+// Antes cada despacho esperava até 5 s pelo GPS de alta precisão do navegador.
+const GPS_VALIDADE_MS = 5 * 60 * 1000;
+let gpsGestorCache = { lat: null, lng: null, em: 0 };
+const registrarGpsGestor = (lat, lng) => {
+    if (Number.isFinite(lat) && Number.isFinite(lng)) gpsGestorCache = { lat, lng, em: Date.now() };
+};
+const lerGpsGestor = (esperaMaxMs = 1500) => new Promise((resolve) => {
+    const cacheValido = gpsGestorCache.lat != null && Date.now() - gpsGestorCache.em < GPS_VALIDADE_MS;
+    if (cacheValido) return resolve({ lat: gpsGestorCache.lat, lng: gpsGestorCache.lng });
+    const ultimo = () => (gpsGestorCache.lat != null
+        ? { lat: gpsGestorCache.lat, lng: gpsGestorCache.lng }
+        : { lat: null, lng: null });
+    if (!navigator.geolocation) return resolve(ultimo());
+    let concluido = false;
+    const concluir = (valor) => { if (!concluido) { concluido = true; resolve(valor); } };
+    setTimeout(() => concluir(ultimo()), esperaMaxMs);
     navigator.geolocation.getCurrentPosition(
         (pos) => {
-            console.log("🚀 [GPS DESPACHO] Capturado! Lat:", pos.coords.latitude);
-            resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+            registrarGpsGestor(pos.coords.latitude, pos.coords.longitude);
+            concluir({ lat: pos.coords.latitude, lng: pos.coords.longitude });
         },
-        (err) => {
-            console.warn("⚠️ [GPS DESPACHO] Falha:", err.message);
-            resolve({ lat: null, lng: null });
-        },
-        { enableHighAccuracy: true, timeout: 5000 }
+        () => concluir(ultimo()),
+        { enableHighAccuracy: false, maximumAge: GPS_VALIDADE_MS, timeout: esperaMaxMs }
     );
 });
 
-// mapa dinamicamente importado para prevenir que falhas no build do pacote quebrem o app
+const getColetaAtual = () => lerGpsGestor();
+const obterGpsDespacho = () => lerGpsGestor();
+
+// Texto de um card para o WhatsApp (mesmo formato do card na tela):
+// número, cliente e tipo em negrito, endereço, observação, canetinha e prancheta.
+// Sem "Ajustar localização", "Remover" e "Navegar".
+const ROTULO_TIPO_WHATSAPP = { entrega: 'Entrega', recolha: 'Recolha', coleta: 'Coleta', outros: 'Outros', outro: 'Outros' };
+const formatarCardWhatsApp = (p, numero) => {
+    const tipoChave = String(p.tipo || 'entrega').toLowerCase().trim();
+    const tipo = ROTULO_TIPO_WHATSAPP[tipoChave] || String(p.tipo || 'Entrega').trim();
+    const obs = String(p.obs || p.observacoes || '').trim();
+    const linhas = [
+        String(numero),
+        `*${String(p.cliente || '').trim()}*`,
+        `*${tipo}*`,
+        `📍 ${String(p.endereco || '').trim()}`
+    ];
+    if (obs) linhas.push('Obs:', obs);
+    linhas.push('🖊️', '📋');
+    return linhas.join('\n');
+};
+
 function App() {
     const [rotaPronta, setRotaPronta] = useState(false);
     const [rotaOrdenadaState, setRotaOrdenadaState] = useState([]);
@@ -188,6 +214,7 @@ function App() {
                         console.log("🎯 [GPS DASHBOARD] Sucesso nativo do navegador:", pos.coords.latitude, pos.coords.longitude);
                         const newState = { lat: pos.coords.latitude, lng: pos.coords.longitude, capturado: true };
                         gpsGestorRef.current = newState;
+                        registrarGpsGestor(pos.coords.latitude, pos.coords.longitude);
                         setGpsGestor(newState);
                     },
                     (error) => {
@@ -265,6 +292,28 @@ function App() {
     const [pedidosPendentes, setPedidosPendentes] = useState([]);
     const [cardCopiado, setCardCopiado] = useState(null);
     const [toastCopiarTudo, setToastCopiarTudo] = useState(false);
+    // Rotas enviadas ficam salvas no banco (tabela `rotas`), então aparecem em
+    // qualquer computador: o gestor pode mandar ao WhatsApp depois do envio.
+    const [rotasEnviadas, setRotasEnviadas] = useState([]);
+    const carregarRotasEnviadas = useCallback(async () => {
+        try {
+            const { data, error } = await supabase
+                .from('rotas')
+                .select('id, motorista_id, entregas, created_at')
+                .order('created_at', { ascending: false })
+                .limit(5);
+            if (error) throw error;
+            setRotasEnviadas(Array.isArray(data) ? data : []);
+        } catch (e) { console.warn('Não foi possível carregar as rotas enviadas', e); }
+    }, []);
+    useEffect(() => { carregarRotasEnviadas(); }, [carregarRotasEnviadas]);
+    const enviarRotaWhatsApp = (rota) => {
+        const itens = (rota && Array.isArray(rota.entregas)) ? rota.entregas : [];
+        if (!itens.length) return;
+        const texto = itens.map((p, i) => formatarCardWhatsApp(p, i + 1)).join('\n\n');
+        navigator.clipboard.writeText(texto).catch(() => { });
+        window.open('https://wa.me/?text=' + encodeURIComponent(texto), '_blank', 'noopener');
+    };
     // compat shim: estado para seleções de vagas (se o projeto usar esse nome em outros trechos)
     const [vagasSelecionadas, setVagasSelecionadas] = useState([]);
     // estado para controles de marcadores do mapa (visibilidade separada dos cards)
@@ -309,8 +358,18 @@ function App() {
     // Controle visual: flag para quando o mapa foi limpo por ação do usuário
     const [mapCleared, setMapCleared] = useState(false);
 
-    const autoGeoEmAndamentoRef = useRef(false);
-    const idsSemCoordsTentadosRef = useRef(new Set());
+    const [recuperandoLocalizacoes, setRecuperandoLocalizacoes] = useState(false);
+
+    // Pontos da Mapbox TEMPORÁRIA (permanent=false): ficam só em memória nesta sessão,
+    // para exibir/rotear. Nunca são gravados em `entregas` nem em `localizacoes_confirmadas`.
+    const pontosTemporariosRef = useRef(new Map());
+    const aplicarPontosTemporarios = useCallback((lista) => (Array.isArray(lista) ? lista : []).map(item => {
+        if (!item || coordenadasNaRegiaoDeEntregas(item.lat, item.lng)) return item;
+        const temporario = pontosTemporariosRef.current.get(item.id);
+        return temporario
+            ? { ...item, lat: temporario.lat, lng: temporario.lng, localizacaoAproximada: true }
+            : item;
+    }), []);
 
     // Atualiza o estado `entregas` garantindo ordenação por `ordem_logistica`.
     const carregarDados = React.useCallback(async () => {
@@ -326,7 +385,7 @@ function App() {
 
             if (error) throw error;
 
-            const todasAsEntregas = data || [];
+            const todasAsEntregas = aplicarPontosTemporarios(data || []);
 
             // 🎯 LÓGICA 1: Cards da Central -> apenas 'pendente' e 'adicionado' (em_rota já saiu da Central)
             const statusCentral = ['adicionado', 'pendente'];
@@ -339,50 +398,10 @@ function App() {
 
             console.log(`✅ Central: ${pendentes.length} | Mapa: ${(todasAsEntregas || []).length}`);
 
-            // 🎯 LÓGICA 3: Auto-recuperação em background de cards com "⚠️ Sem coords"
-            const itensSemCoords = pendentes.filter(
-                item => item && item.id && (!item.lat || !item.lng) && item.endereco && !idsSemCoordsTentadosRef.current.has(item.id)
-            );
-            if (itensSemCoords.length > 0 && !autoGeoEmAndamentoRef.current) {
-                autoGeoEmAndamentoRef.current = true;
-                (async () => {
-                    try {
-                        for (let i = 0; i < itensSemCoords.length; i++) {
-                            const item = itensSemCoords[i];
-                            idsSemCoordsTentadosRef.current.add(item.id);
-                            try {
-                                console.log(`🔄 [AUTO-GEO] Recuperando coordenadas para card #${item.id}: "${item.endereco}"`);
-                                const resGeo = await buscarCoordenadas(item.endereco);
-                                const novaLat = resGeo && resGeo.lat != null ? parseFloat(resGeo.lat) : null;
-                                const novaLng = resGeo && resGeo.lng != null ? parseFloat(resGeo.lng) : null;
-                                if (Number.isFinite(novaLat) && Number.isFinite(novaLng) && novaLat !== 0 && novaLng !== 0) {
-                                    await supabase.from('entregas').update({ lat: novaLat, lng: novaLng }).eq('id', item.id);
-                                    const aplicarCoords = prev => (Array.isArray(prev) ? prev : []).map(p =>
-                                        p && p.id === item.id ? { ...p, lat: novaLat, lng: novaLng } : p
-                                    );
-                                    setPedidosPendentes(aplicarCoords);
-                                    setEntregas(aplicarCoords);
-                                    setEntregaMarkers(aplicarCoords);
-                                    console.log(`✅ [AUTO-GEO] Coordenadas atualizadas para card #${item.id}:`, { lat: novaLat, lng: novaLng });
-                                } else {
-                                    console.warn(`⚠️ [AUTO-GEO] Não foi possível geocodificar card #${item.id}: "${item.endereco}"`);
-                                }
-                            } catch (errItem) {
-                                console.warn(`⚠️ [AUTO-GEO] Exceção ao geocodificar card #${item.id}:`, errItem);
-                            }
-                            if (i < itensSemCoords.length - 1) {
-                                await new Promise(r => setTimeout(r, 1100)); // respeita limite de 1 req/s do Nominatim
-                            }
-                        }
-                    } finally {
-                        autoGeoEmAndamentoRef.current = false;
-                    }
-                })();
-            }
         } catch (e) {
             console.error("Erro na sincronização de visibilidade:", e);
         }
-    }, []);
+    }, [aplicarPontosTemporarios]);
     // <-- Properly close carregarDados function here
 
     // Simples função para recarregar apenas os pins (mais leve que carregarDados)
@@ -400,7 +419,7 @@ function App() {
                 console.warn('carregarPins: erro ao buscar entregas', error);
                 return;
             }
-            const list = Array.isArray(data) ? data : [];
+            const list = aplicarPontosTemporarios(Array.isArray(data) ? data : []);
             const formatados = (list || []).map(item => ({
                 ...item,
                 lat: Number(item && (item.lat ?? item.latitude) || 0),
@@ -432,7 +451,7 @@ function App() {
         } catch (e) {
             console.warn('carregarPins: exceção', e);
         }
-    }, []);
+    }, [aplicarPontosTemporarios]);
 
     // UseEffect para recarregar pins inicialmente (polling 60s removido)
     useEffect(() => {
@@ -470,7 +489,7 @@ function App() {
                     // Mapeamos a lista existente. Se o ID bater, atualizamos os dados.
                     // Se não bater, mantemos o que já estava lá. Isso preserva os outros pinos.
                     return listaAtual.map(item =>
-                        item.id === payload.new.id ? { ...item, ...payload.new } : item
+                        item.id === payload.new.id ? aplicarPontosTemporarios([{ ...item, ...payload.new }])[0] : item
                     );
                 });
             })
@@ -480,7 +499,7 @@ function App() {
         return () => {
             try { supabase.removeChannel(canalEntregas); } catch (e) { /* ignore */ }
         };
-    }, [carregarDados]);
+    }, [carregarDados, aplicarPontosTemporarios]);
 
     async function limparMarcadores() {
         // Prompt first and bail early if cancelled
@@ -2003,13 +2022,20 @@ function App() {
 
             // motorista_id is TEXT in the DB - use string comparison
             const { data: remData } = await supabase.from('entregas').select('*').eq('motorista_id', String(motoristaId)).in('status', ['pendente', 'em_rota']);
-            remainingForDriver = remData || [];
+            remainingForDriver = aplicarPontosTemporarios(remData || []);
             if (!remainingForDriver.length) return;
+
+            // Paradas sem coordenada (nem confirmada nem temporária) vão para o fim da fila,
+            // fora do cálculo de rota, para não virar ponto (0,0).
+            const semCoordenada = remainingForDriver.filter(r => !coordenadasNaRegiaoDeEntregas(r.lat, r.lng));
+            const usaPontoTemporario = remainingForDriver.some(r => r.localizacaoAproximada);
 
             // perform greedy ordering starting from origin
             const ordered = [];
             let cur = { ...origin };
-            const list = remainingForDriver.map(r => ({ ...r, lat: Number(r.lat), lng: Number(r.lng) }));
+            const list = remainingForDriver
+                .filter(r => coordenadasNaRegiaoDeEntregas(r.lat, r.lng))
+                .map(r => ({ ...r, lat: Number(r.lat), lng: Number(r.lng) }));
             while (list.length) {
                 let bestIdx = 0, bestDist = Infinity;
                 for (let i = 0; i < list.length; i++) {
@@ -2020,12 +2046,12 @@ function App() {
                 ordered.push(next);
                 cur = { lat: next.lat, lng: next.lng };
             }
-            remainingForDriver = ordered;
+            remainingForDriver = [...ordered, ...semCoordenada];
 
             // now call Mapbox directions to get polyline
             let routeGeo = null;
             try {
-                routeGeo = await getRouteGeometry(origin, remainingForDriver, {});
+                routeGeo = ordered.length ? await getRouteGeometry(origin, ordered, {}) : null;
             } catch (err) { 
                 console.warn('⚠️ Directions fail (Emergency Bypass Activated)', err); 
                 // 🛑 BYPASS: Create a simple polyline using raw coordinates to avoid blocking dispatch
@@ -2034,7 +2060,7 @@ function App() {
                         type: 'LineString',
                         coordinates: [
                             [origin.lng, origin.lat],
-                            ...remainingForDriver.map(p => [Number(p.lng), Number(p.lat)])
+                            ...ordered.map(p => [Number(p.lng), Number(p.lat)])
                         ]
                     }
                 };
@@ -2051,7 +2077,8 @@ function App() {
             } catch (e) { console.error('persist order error', e); } finally { isUpdatingRef.current = false; }
             // Apply local state updates so UI shows 'em_rota' and ordem_logistica immediately
             try { applyLocalEntregasUpdates(remainingForDriver.map((item, i) => ({ id: item.id, ordem_logistica: i + 1, status: 'em_rota' }))); } catch (e) { /* ignore */ }
-            if (routeGeo && routeGeo.geometry) {
+            // Rota que passa por ponto temporário não é persistida (o traçado revelaria a coordenada).
+            if (routeGeo && routeGeo.geometry && !usaPontoTemporario) {
                 try { await supabase.from('entregas').update({ rota_polyline: JSON.stringify(routeGeo.geometry) }).eq('motorista_id', String(motoristaId)); } catch (e) { console.error('persist polyline error', e); }
             }
 
@@ -2076,7 +2103,7 @@ function App() {
                 return;
             } catch (e) { /* ignore cache read issues */ }
         }
-    }, []); // <-- Properly close the React.useCallback definition
+    }, [aplicarPontosTemporarios]); // <-- Properly close the React.useCallback definition
 
     // --- Mapbox Matrix helper: retorna array de durations do origin para cada destination (versão blindada)
     async function getRoadDistances(origin, destinations = []) {
@@ -2154,11 +2181,16 @@ function App() {
                     const s = String(it.status || '').trim().toLowerCase();
                     return s === 'pendente' || s === 'em_rota';
                 } catch (e) { return false; }
-            }).map(it => ({ ...it, lat: Number(it.lat), lng: Number(it.lng) }));
+            });
+            pendentes = aplicarPontosTemporarios(pendentes);
+            const semCoordenada = pendentes.filter(it => !coordenadasNaRegiaoDeEntregas(it.lat, it.lng));
+            pendentes = pendentes
+                .filter(it => coordenadasNaRegiaoDeEntregas(it.lat, it.lng))
+                .map(it => ({ ...it, lat: Number(it.lat), lng: Number(it.lng) }));
 
             // TRAVA: se não há pendentes, não chamamos Mapbox (evita Matrix 422)
             if (!pendentes || pendentes.length === 0) {
-                return [];
+                return semCoordenada;
             }
 
             const ordenada = [];
@@ -2198,7 +2230,7 @@ function App() {
                 origem = { lat: Number(escolhido.lat), lng: Number(escolhido.lng) };
             }
 
-            return ordenada;
+            return [...ordenada, ...semCoordenada];
         } catch (e) {
             console.warn('organizarRotaInteligente failed:', e);
             return [];
@@ -2308,18 +2340,20 @@ function App() {
     useEffect(() => {
         if (!HAS_SUPABASE_CREDENTIALS) return;
 
-        const handleListEvent = (payload) => {
+        // Um envio de rota gera um evento por entrega; antes cada evento refazia a
+        // consulta completa (20 entregas = 20 consultas). Agora agrupa em uma só.
+        let timerRecarga = null;
+        const handleListEvent = () => {
             try {
                 // If we're currently performing updates (assignDriver/recalc), ignore realtime changes
                 if (isUpdatingRef.current) return;
-
-                // Re-fetch pins to guarantee database ordering and avoid race conditions
-                try {
-                    if (typeof carregarPins === 'function') {
-                        // keep it fire-and-forget; carregarPins has its own error handling
-                        carregarPins();
-                    }
-                } catch (e) { console.warn('Erro ao recarregar pins via realtime:', e); }
+                if (timerRecarga) clearTimeout(timerRecarga);
+                timerRecarga = setTimeout(() => {
+                    timerRecarga = null;
+                    try {
+                        if (typeof carregarPins === 'function') carregarPins();
+                    } catch (e) { console.warn('Erro ao recarregar pins via realtime:', e); }
+                }, 400);
             } catch (e) { console.warn('Erro ao manipular evento realtime (handleListEvent):', e); }
         };
 
@@ -2331,7 +2365,10 @@ function App() {
                     .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'entregas' }, handleListEvent)
                     .subscribe();
 
-                return () => { try { supabase.removeChannel(chan); } catch (e) { chan.unsubscribe && chan.unsubscribe(); } };
+                return () => {
+                    if (timerRecarga) clearTimeout(timerRecarga);
+                    try { supabase.removeChannel(chan); } catch (e) { chan.unsubscribe && chan.unsubscribe(); }
+                };
             } catch (e) { console.warn('Erro criando canal realtime para entregas:', e); }
         }
 
@@ -2412,9 +2449,13 @@ function App() {
     }, [abaAtiva, recentList]); // eslint-disable-line react-hooks/exhaustive-deps
 
     // 🛠️ CORRIGIR ENDEREÇO: sobrescreve lat/lng do registro com as coordenadas reais de conclusão
-    const corrigirEnderecoCliente = async (e, clienteNome, entregaId, latC, lngC) => {
+    // O GPS de conclusão é dado próprio: o gestor o confirma como localização do endereço
+    // (RPC salva em localizacoes_confirmadas e propaga para entregas pendentes/em rota).
+    const corrigirEnderecoCliente = async (e, clienteNome, endereco, entregaId, latC, lngC) => {
         e.stopPropagation();
         try {
+            if (!window.confirm('Salvar o ponto onde o motorista concluiu a última entrega como localização confirmada deste endereço?')) return;
+            await salvarCoordenadasEntrega({ endereco }, { lat: latC, lng: lngC });
             const { error } = await supabase
                 .from('entregas')
                 .update({ lat: latC, lng: lngC })
@@ -2428,26 +2469,6 @@ function App() {
             console.error('[GPS Validation] erro ao corrigir endereço:', err);
             alert('Erro ao corrigir o endereço. Tente novamente.');
         }
-    };
-
-    // 🧠 MEMÓRIA DO MOTORISTA: verifica se já temos coordenadas exatas de conclusão para este endereço
-    const buscarMemoriaDoMotorista = async (enderecoBuscado) => {
-        try {
-            const { data, error } = await supabase
-                .from('entregas')
-                .select('lat_conclusao, lng_conclusao')
-                .eq('status', 'entregue')
-                .ilike('endereco', `%${enderecoBuscado}%`)
-                .not('lat_conclusao', 'is', null)
-                .order('created_at', { ascending: false })
-                .limit(1);
-
-            if (data && data.length > 0 && data[0].lat_conclusao) {
-                console.log("🧠 [MEMÓRIA] Coordenada exata recuperada do histórico!");
-                return { lat: parseFloat(data[0].lat_conclusao), lng: parseFloat(data[0].lng_conclusao) };
-            }
-            return null;
-        } catch (e) { return null; }
     };
 
     const adicionarAosPendentes = async (e) => {
@@ -2464,40 +2485,7 @@ function App() {
 
         try {
             const enderecoTrim = String(enderecoEntrega || '').trim();
-            console.log("🔍 Preparando endereço e buscando coordenadas para:", enderecoTrim);
-
-            // 1) Limpeza da query para o MAPBOX (pino mais confiável)
-            const enderecoLimpoParaMapa = montarQueryMapbox(enderecoTrim);
-
-            // 2) Buscar coordenadas: primeiro tenta memória do histórico, depois Fallback Inteligente em 3 tentativas
-            let coords = { lat: 0, lng: 0 };
-            try {
-                // 2a) Tenta a memória do motorista (lat_conclusao / lng_conclusao do histórico)
-                const memoriaCoords = (await buscarMemoriaDoMotorista(enderecoTrim)) || (await buscarMemoriaDoMotorista(enderecoLimpoParaMapa));
-                if (memoriaCoords) {
-                    coords = memoriaCoords;
-                    console.log("📍 Coordenadas recuperadas da memória do histórico:", coords);
-                } else {
-                    console.log("🗺️ Endereço novo. Buscando coordenadas com limpeza e fallback inteligente...");
-                    const res = await buscarCoordenadas(enderecoTrim);
-                    if (res && res.lat != null && res.lng != null) {
-                        coords = { lat: Number(res.lat), lng: Number(res.lng) };
-                        console.log("📍 Coordenadas encontradas para query de mapa:", enderecoLimpoParaMapa, coords, res.precisao || res.precision || null);
-                        // Validação de município: alerta se resultado for fora da área de atuação
-                        try {
-                            const _AREAS_VALIDAS = ['palhoca', 'sao jose', 'florianopolis', 'biguacu', 'ingleses', 'santo amaro', 'governador celso ramos', 'santa catarina'];
-                            const _displayNorm = String(res.display_name || res.place_name || '').toLowerCase().normalize('NFD').replace(/\p{Diacritic}/gu, '');
-                            if (_displayNorm && !_AREAS_VALIDAS.some(a => _displayNorm.includes(a))) {
-                                alert('⚠️ Endereço fora da área de atuação!');
-                            }
-                        } catch (_e) { /* ignore */ }
-                    } else {
-                        console.warn("⚠️ Nenhuma coordenada confiável encontrada para a query do mapa. Salvando como nulo.");
-                    }
-                }
-            } catch (err) {
-                console.error("❌ Erro ao obter coordenadas:", err);
-            }
+            const coords = await localizarDestino(enderecoTrim);
 
             // 3) Payload puro: cliente e endereço salvos exatamente como digitados
             const nomeLimpo = String(nomeCliente || '').trim();
@@ -2513,8 +2501,10 @@ function App() {
                 status: 'pendente',
                 tipo: tipoEncomenda || 'Entrega',
                 obs: observacoesGestor || '',
-                lat: (Number.isFinite(coords.lat) && coords.lat !== 0) ? parseFloat(coords.lat) : null,
-                lng: (Number.isFinite(coords.lng) && coords.lng !== 0) ? parseFloat(coords.lng) : null,
+                // Geocodes temporários podem orientar o fluxo em memória, mas só
+                // coordenadas confirmadas pelo motorista/gestor vão para a entrega.
+                lat: coords?.confirmado ? coords.lat : null,
+                lng: coords?.confirmado ? coords.lng : null,
                 endereco_coleta: localColeta.lat ? 'Localização Dinâmica (Gestor)' : null,
                 lat_coleta: localColeta.lat || null,
                 lng_coleta: localColeta.lng || null
@@ -2530,6 +2520,9 @@ function App() {
             if (error) throw error;
 
             const newPedido = inserted[0];
+            if (coords && !coords.confirmado && coordenadasNaRegiaoDeEntregas(coords.lat, coords.lng)) {
+                pontosTemporariosRef.current.set(newPedido.id, { lat: coords.lat, lng: coords.lng });
+            }
 
             // ✅ PASSO 1: Atualiza a barra lateral e o localStorage em tempo real —
             // usa a chave composta (nome|endereco) para manter múltiplos endereços válidos do mesmo cliente
@@ -2559,16 +2552,14 @@ function App() {
             try { if (typeof carregarDados === 'function') await carregarDados(); } catch (e) { /* ignore */ }
 
             // Foca o mapa no novo ponto se ele for válido
-            if (Number.isFinite(coords.lat) && coords.lat !== 0) {
-                try { setMapFocusCoords(coords); } catch (e) { /* ignore */ }
-            }
+            if (coords) setMapFocusCoords(coords);
 
             // Limpa os campos
             setNomeCliente('');
             setEnderecoEntrega('');
             setObservacoesGestor('');
 
-            alert('📍 Ponto cadastrado e pronto para despacho!');
+            if (coords) alert('📍 Ponto cadastrado e pronto para despacho!');
 
         } catch (err) {
             console.error(err);
@@ -2792,8 +2783,29 @@ function App() {
         }
     };
 
+    // Confirmadas (dado próprio) são copiadas para a entrega; temporárias ficam só em memória.
+    const registrarPontosRecuperados = async (atualizadas) => {
+        let confirmadas = 0, temporarias = 0, falhas = 0;
+        for (const [id, ponto] of atualizadas) {
+            if (ponto.confirmado) {
+                const { error } = await supabase.from('entregas')
+                    .update({ lat: ponto.lat, lng: ponto.lng })
+                    .eq('id', id)
+                    .in('status', ['adicionado', 'pendente', 'em_rota']);
+                if (error) falhas++; else confirmadas++;
+                pontosTemporariosRef.current.delete(id);
+            } else {
+                pontosTemporariosRef.current.set(id, { lat: ponto.lat, lng: ponto.lng });
+                temporarias++;
+            }
+        }
+        return { confirmadas, temporarias, falhas };
+    };
+
+
     // Reorganizar rota: busca fresquinha do banco + Vizinho Mais Próximo a partir do GPS do motorista
     const handleReorganizarRota = async () => {
+        if (recuperandoLocalizacoes) return;
         setIsCalculating(true);
         try {
             // 1. Busca fresquinha do banco: garante que pedidos recém-adicionados entrem no cálculo
@@ -2812,34 +2824,19 @@ function App() {
                 return;
             }
 
-            // 1.1 Resgate automático no banco (Supabase) para os cards que ainda estiverem com "Sem coords"
+            const { atualizadas } = await recuperarCoordenadasEntregas(
+                todasEntregas.filter(item => !pontosTemporariosRef.current.has(item.id))
+            );
+            await registrarPontosRecuperados(atualizadas);
+            for (const [id, ponto] of pontosTemporariosRef.current) {
+                if (!atualizadas.has(id)) atualizadas.set(id, { ...ponto, aproximado: true, confirmado: false });
+            }
             for (const item of todasEntregas) {
-                if ((!item.lat || !item.lng) && item.endereco) {
-                    try {
-                        console.log(`🔄 [REORGANIZAR ROTA] Tentando geocodificar item sem coords (#${item.id}):`, item.endereco);
-                        const mem = await buscarMemoriaDoMotorista(item.endereco);
-                        const resGeo = mem || (await buscarCoordenadas(item.endereco));
-                        if (resGeo && resGeo.lat != null && resGeo.lng != null) {
-                            const novaLat = parseFloat(resGeo.lat);
-                            const novaLng = parseFloat(resGeo.lng);
-                            if (Number.isFinite(novaLat) && Number.isFinite(novaLng) && novaLat !== 0 && novaLng !== 0) {
-                                item.lat = novaLat;
-                                item.lng = novaLng;
-                                await supabase
-                                    .from('entregas')
-                                    .update({ lat: novaLat, lng: novaLng })
-                                    .eq('id', item.id);
-                                console.log(`✅ [REORGANIZAR ROTA] Coordenadas salvas no Supabase para #${item.id}:`, { lat: novaLat, lng: novaLng });
-                            }
-                        }
-                    } catch (errGeo) {
-                        console.warn(`⚠️ [REORGANIZAR ROTA] Erro ao recuperar coords para #${item.id}:`, errGeo);
-                    }
-                }
+                if (atualizadas.has(item.id)) Object.assign(item, atualizadas.get(item.id));
             }
 
-            const pedidosValidos = todasEntregas.filter(p => p.lat && p.lng);
-            const pedidosSemCoords = todasEntregas.filter(p => !p.lat || !p.lng);
+            const pedidosValidos = todasEntregas.filter(p => coordenadasNaRegiaoDeEntregas(p.lat, p.lng));
+            const pedidosSemCoords = todasEntregas.filter(p => !coordenadasNaRegiaoDeEntregas(p.lat, p.lng));
 
             // 2. Ponto Zero: onde o motorista está agora?
             let atualLat = -27.5953; // Posição fallback (Central)
@@ -2891,24 +2888,8 @@ function App() {
             // 4. Grava a nova ordem no banco de dados
             console.log('💾 Salvando a nova ordem no Supabase...');
             
-            // BLOQUEIO OBRIGATÓRIO DE GPS ANTES DO PAYLOAD EM MASSA
-            const coordsGestor = await new Promise((resolve) => {
-                if (!navigator.geolocation) {
-                    console.error("❌ [GPS MASTER] Geolocation não disponível no navegador (Contexto não seguro/inseguro?)");
-                    return resolve({ lat: null, lng: null });
-                }
-                navigator.geolocation.getCurrentPosition(
-                    (pos) => {
-                        console.log("🚀 [GPS MASTER] Trava acionada! Lat:", pos.coords.latitude);
-                        resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude });
-                    },
-                    (err) => {
-                        console.warn("⚠️ [GPS MASTER] Erro ou timeout:", err.message);
-                        resolve({ lat: null, lng: null });
-                    },
-                    { enableHighAccuracy: true, timeout: 5000 }
-                );
-            });
+            // GPS do gestor (cache recente; no máximo ~1,5 s de espera)
+            const coordsGestor = await obterGpsDespacho();
 
             // Exemplo de aplicação obrigatória no array antes de enviar ao Supabase:
             const payloadFinal = rotaOrdenada.map(item => ({
@@ -2921,22 +2902,22 @@ function App() {
             const sessaoReordem = await supabase.auth.getSession();
             console.log('🔍 [DEBUG RLS] Sessão Atual (Reordenação):', sessaoReordem);
             
-            for (let i = 0; i < payloadFinal.length; i++) {
-                const novaOrdem = i + 1; // 1, 2, 3, 4... sem duplicatas!
-                const updateFields = {
-                    ordem_logistica: novaOrdem,
-                    endereco_coleta: payloadFinal[i].endereco_coleta,
-                    lat_coleta: payloadFinal[i].lat_coleta,
-                    lng_coleta: payloadFinal[i].lng_coleta
-                };
-                if (payloadFinal[i].lat && payloadFinal[i].lng) {
-                    updateFields.lat = payloadFinal[i].lat;
-                    updateFields.lng = payloadFinal[i].lng;
-                }
-                await supabase
+            // Grava todas as posições em paralelo (antes: uma por vez, em sequência).
+            isUpdatingRef.current = true;
+            try {
+                const resultados = await Promise.all(payloadFinal.map((item, i) => supabase
                     .from('entregas')
-                    .update(updateFields)
-                    .eq('id', payloadFinal[i].id);
+                    .update({
+                        ordem_logistica: i + 1, // 1, 2, 3, 4... sem duplicatas!
+                        endereco_coleta: item.endereco_coleta,
+                        lat_coleta: item.lat_coleta,
+                        lng_coleta: item.lng_coleta
+                    })
+                    .eq('id', item.id)));
+                const falha = resultados.find(r => r && r.error);
+                if (falha) throw falha.error;
+            } finally {
+                isUpdatingRef.current = false;
             }
 
             // 5. Recarrega a tela para o gestor ver a mágica
@@ -2982,10 +2963,18 @@ function App() {
         setIsCalculating(true);
         try {
             // Vincula no Supabase usando o UUID (ou fallback do v10 if UUID não estiver disponível)
-            const { error } = await supabase
-                .from('entregas')
-                .update({ motorista_id: valorParaGuardar })
-                .or('status.eq.pendente,status.eq.em_rota');
+            // Antes: atualizava TODAS as entregas pendentes/em rota do sistema,
+            // tomando as entregas de outros motoristas. Agora só a fila da Central.
+            const idsDaFila = ((rotaOrdenadaState && rotaOrdenadaState.length) ? rotaOrdenadaState : (pedidosPendentes || []))
+                .filter(p => p && ['pendente', 'adicionado'].includes(String(p.status || '').trim().toLowerCase()))
+                .map(p => p.id)
+                .filter(id => id !== undefined && id !== null);
+            const { error } = idsDaFila.length
+                ? await supabase
+                    .from('entregas')
+                    .update({ motorista_id: valorParaGuardar })
+                    .in('id', idsDaFila)
+                : { error: null };
 
             if (error) throw error;
 
@@ -3010,7 +2999,15 @@ function App() {
                 return;
             }
 
-            let idsParaAtualizar = (rotaOrdenadaState || []).map(i => i && i.id).filter(Boolean);
+            const motoristaDestino = String(motoristaSelecionadoId).trim();
+            // Só entregas da Central (pendente/adicionado) ou já deste motorista;
+            // nunca as que estão em rota com outro motorista.
+            const podeDespachar = (item) => {
+                const status = String(item?.status || '').trim().toLowerCase();
+                return ['pendente', 'adicionado'].includes(status) ||
+                    String(item?.motorista_id || '') === motoristaDestino;
+            };
+            let idsParaAtualizar = (rotaOrdenadaState || []).filter(podeDespachar).map(i => i && i.id).filter(Boolean);
             
             if (!idsParaAtualizar || idsParaAtualizar.length === 0) {
                 console.warn("⚠️ [EMERGENCY] rotaOrdenadaState vazio. Usando pedidosPendentes como fallback.");
@@ -3053,6 +3050,23 @@ function App() {
                 console.error('Erro Supabase:', upErr);
                 throw upErr;
             }
+
+            // 1.1) Guarda a rota enviada no banco para o WhatsApp continuar disponível
+            try {
+                const fonte = (rotaOrdenadaState && rotaOrdenadaState.length) ? rotaOrdenadaState : (pedidosPendentes || []);
+                const porId = new Map(fonte.filter(Boolean).map(p => [p.id, p]));
+                const itens = idsParaAtualizar.map(id => porId.get(id)).filter(Boolean)
+                    .map(p => ({ id: p.id, cliente: p.cliente, tipo: p.tipo, endereco: p.endereco, obs: p.obs || p.observacoes || '' }));
+                const { error: erroRota } = await supabase.from('rotas').insert([{
+                    motorista_id: motoristaUUID,
+                    entregas_ids: idsParaAtualizar,
+                    entregas: itens,
+                    status: 'enviada',
+                    created_at: new Date().toISOString()
+                }]);
+                if (erroRota) throw erroRota;
+                carregarRotasEnviadas();
+            } catch (e) { console.warn('Não foi possível guardar a rota enviada', e); }
 
             // 2) LIMPEZA IMEDIATA DO ESTADO LOCAL
             // Remove exatamente os itens despachados (otimista) antes do reload
@@ -3429,6 +3443,7 @@ function App() {
                                             style={{ ...inputStyle, border: inputEnderecoInvalid ? '1px solid #ef4444' : '1px solid #cbd5e1' }}
                                         />
                                         <div style={{ marginTop: 8, fontSize: 12, color: '#94a3b8' }}>Exemplo ideal: Rua Dom Pedro II, 176, Campinas, São José, SC</div>
+                                        <ConferenciaEndereco endereco={enderecoEntrega} cor={theme.textLight} />
                                         {enderecoGeocodeNotFound && (
                                             <div style={{ marginTop: 8, color: '#f59e0b', fontSize: 13 }}>⚠️ Endereço não encontrado! Melhore sua digitação ou siga o padrão: Rua, Número, Bairro, Cidade.</div>
                                         )}
@@ -3532,7 +3547,7 @@ function App() {
                                                     <div className="addr" style={{ fontSize: '13px', color: theme.textLight }}>{it.endereco}</div>
                                                     {precisaCorrecao && (
                                                         <button
-                                                            onClick={(e) => corrigirEnderecoCliente(e, it.cliente, gpsInfo.entregaId, gpsInfo.latConclusao, gpsInfo.lngConclusao)}
+                                                            onClick={(e) => corrigirEnderecoCliente(e, it.cliente, it.endereco, gpsInfo.entregaId, gpsInfo.latConclusao, gpsInfo.lngConclusao)}
                                                             style={{
                                                                 marginTop: 8,
                                                                 padding: '5px 11px',
@@ -3787,6 +3802,34 @@ function App() {
 
                         </div>
                         {/* --- FIM DO CABEÇALHO --- */}
+                        {/* ROTAS ENVIADAS: salvas no banco, disponíveis em qualquer computador */}
+                        {rotasEnviadas.length > 0 && (
+                            <div style={{ border: `1px solid ${theme.border || 'rgba(127,127,127,0.25)'}`, borderRadius: '10px', padding: '12px 14px', marginBottom: '16px' }}>
+                                <div style={{ fontWeight: 700, fontSize: '14px', marginBottom: '8px', color: theme.textMain }}>Rotas enviadas</div>
+                                {rotasEnviadas.map((rota, idx) => {
+                                    const qtd = Array.isArray(rota.entregas) ? rota.entregas.length : 0;
+                                    const mot = (frota || []).find(m => String(m.id) === String(rota.motorista_id));
+                                    const quando = rota.created_at
+                                        ? new Date(rota.created_at).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+                                        : '';
+                                    return (
+                                        <div key={rota.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', padding: '6px 0', borderTop: idx ? `1px solid ${theme.border || 'rgba(127,127,127,0.15)'}` : 'none' }}>
+                                            <span style={{ fontSize: '13px', color: idx ? theme.textLight : theme.textMain, fontWeight: idx ? 400 : 600 }}>
+                                                {idx === 0 ? 'Última: ' : ''}{(mot && mot.nome) || 'Motorista'} · {qtd} {qtd === 1 ? 'parada' : 'paradas'}{quando ? ' · ' + quando : ''}
+                                            </span>
+                                            <button
+                                                type="button"
+                                                disabled={!qtd}
+                                                onClick={() => enviarRotaWhatsApp(rota)}
+                                                style={{ background: '#16a34a', color: '#fff', border: 'none', borderRadius: '8px', padding: idx ? '6px 12px' : '10px 18px', fontWeight: 700, fontSize: idx ? '12px' : '14px', cursor: 'pointer' }}
+                                            >
+                                                📲 Enviar no WhatsApp
+                                            </button>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
                         {/* BOTÃO COPIAR TUDO */}
                         {pedidosPendentes && pedidosPendentes.length > 0 && (
                             <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '16px', position: 'relative' }}>
@@ -3805,17 +3848,9 @@ function App() {
                                             const orB = Number(b.ordem_logistica) > 0 ? Number(b.ordem_logistica) : 999;
                                             return orA - orB;
                                         });
-                                        const blocos = ativos.map(p => {
-                                            const tipoLower = String(p.tipo || 'entrega').toLowerCase().trim();
-                                            const titulo = tipoLower === 'recolha'
-                                                ? '*RECOLHA*'
-                                                : tipoLower === 'outros'
-                                                    ? '*OUTROS/ATAS*'
-                                                    : '*ENTREGA*';
-                                            const obs = p.obs || p.observacoes || 'Sem observa\u00e7\u00f5es';
-                                            return `${titulo}\n*CLIENTE:* ${p.cliente || ''}\n*ENDERE\u00c7O:* ${p.endereco || ''}\n*OBS:* ${obs}`;
-                                        });
-                                        const texto = blocos.join('\n---------------------------\n');
+                                        const blocos = ativos.map((p, i) => formatarCardWhatsApp(
+                                            p, Number(p.ordem_logistica) > 0 ? Number(p.ordem_logistica) : i + 1));
+                                        const texto = blocos.join('\n\n');
                                         navigator.clipboard.writeText(texto).catch(() => { });
                                         window.open('https://wa.me/?text=' + encodeURIComponent(texto), '_blank', 'noopener');
                                         setToastCopiarTudo(true);
@@ -3864,7 +3899,9 @@ function App() {
                                                         onAlterarTipo={(novoTipo) => alterarTipoPedido(p, novoTipo)}
                                                     />
                                                 </div>
-                                                <p style={{ fontSize: '13px', color: theme.textLight, margin: '4px 0' }}>📍 {p.endereco} {(!(p.lat && p.lng)) && <span title="Sem coordenadas: não participará da roteirização automática" style={{ color: '#f59e0b', marginLeft: 8 }}>⚠️ Sem coords</span>}</p>
+                                                <p style={{ fontSize: '13px', color: theme.textLight, margin: '4px 0' }}>
+                                                    📍 {p.endereco}
+                                                </p>
                                                 <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, margin: '6px 0', flexWrap: 'wrap' }}>
                                                     <span style={{ fontSize: '13px', fontWeight: 700, color: '#FF8C00', whiteSpace: 'nowrap' }}>Obs:</span>
                                                     <span style={{ fontSize: '13px', fontWeight: 700, color: '#FF8C00', flex: 1, wordBreak: 'break-word', minWidth: 0 }}>
@@ -3879,14 +3916,8 @@ function App() {
                                                             const obsAtualizada = nova.trim();
                                                             try {
                                                                 const camposUpdate = { obs: obsAtualizada };
-                                                                if ((!p.lat || !p.lng) && p.endereco) {
-                                                                    const resGeo = await buscarCoordenadas(p.endereco);
-                                                                    if (resGeo && resGeo.lat != null && resGeo.lng != null) {
-                                                                        camposUpdate.lat = parseFloat(resGeo.lat);
-                                                                        camposUpdate.lng = parseFloat(resGeo.lng);
-                                                                    }
-                                                                }
-                                                                await supabase.from('entregas').update(camposUpdate).eq('id', p.id);
+                                                                const { error } = await supabase.from('entregas').update(camposUpdate).eq('id', p.id);
+                                                                if (error) throw error;
                                                                 setPedidosPendentes(prev => (prev || []).map(item =>
                                                                     item.id === p.id ? { ...item, ...camposUpdate } : item
                                                                 ));
@@ -3899,18 +3930,7 @@ function App() {
                                                     <button
                                                         title="Copiar para WhatsApp"
                                                         onClick={() => {
-                                                            const tipoLower = String(p.tipo || 'entrega').toLowerCase().trim();
-                                                            const tituloCopia = tipoLower === 'recolha'
-                                                                ? '*RECOLHA*'
-                                                                : tipoLower === 'outros'
-                                                                    ? '*OUTROS/ATAS*'
-                                                                    : '*ENTREGA*';
-                                                            const obsTexto = p.obs || p.observacoes || 'Sem observa\u00e7\u00f5es';
-                                                            const texto =
-                                                                `${tituloCopia}\n` +
-                                                                `*CLIENTE:* ${p.cliente || ''}\n` +
-                                                                `*ENDERE\u00c7O:* ${p.endereco || ''}\n` +
-                                                                `*OBS:* ${obsTexto}`;
+                                                            const texto = formatarCardWhatsApp(p, numeroVisual);
                                                             navigator.clipboard.writeText(texto).catch(() => { });
                                                             window.open('https://wa.me/?text=' + encodeURIComponent(texto), '_blank', 'noopener');
                                                             setCardCopiado(p.id);
@@ -4288,7 +4308,6 @@ function App() {
                 )}
             </main>
 
-            {/* Driver selection is now inline; modal-based selection removed. */}
         </div>
     );
 
