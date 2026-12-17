@@ -10,6 +10,7 @@ import SeletorTipoCard from './components/SeletorTipoCard.jsx';
 import ConferenciaEndereco from './components/ConferenciaEndereco.jsx';
 import { localizarDestino, recuperarCoordenadasEntregas, salvarCoordenadasEntrega } from './services/deliveryLocation.js';
 import { calcularRotaCompletaOSRM, obterOrigemMotorista, ordenarParadasRota, gerarChaveRota } from './services/routeService.js';
+import { driverIsOnline, observeDriverPresence } from './services/driverPresence.js';
 
 // Safety: enable Supabase-backed flows during local debugging
 const HAS_SUPABASE_CREDENTIALS = true;
@@ -343,7 +344,13 @@ function App() {
             return [];
         }
     }, [entregas]);
-    const [frota, setFrota] = useState([]); // agora vem de `motoristas`
+    const [registrosFrota, setRegistrosFrota] = useState([]);
+    const [presencaAgora, setPresencaAgora] = useState(() => Date.now());
+    const [erroPresenca, setErroPresenca] = useState(false);
+    const frota = useMemo(() => registrosFrota.map(m => ({
+        ...m,
+        esta_online: driverIsOnline(m, presencaAgora)
+    })), [registrosFrota, presencaAgora]);
     const [totalEntregas, setTotalEntregas] = useState(0);
     const [avisos, setAvisos] = useState([]);
     const [rotaAtiva, setRotaAtiva] = useState([]);
@@ -1290,7 +1297,7 @@ function App() {
     const aprovarMotorista = async (id) => {
         try {
             if (!id) return;
-            const sid = Number(id);
+            const sid = String(id);
             const { data, error } = await supabase.from('motoristas').update({ aprovado: true, acesso: 'aprovado' }).eq('id', sid).select();
             if (error) {
                 console.error('aprovarMotorista db error:', error);
@@ -1778,90 +1785,19 @@ function App() {
         });
     }, []);
 
-    // Realtime: coração do rastreio - escuta UPDATEs na tabela `motoristas`
+    // Snapshot inicial, eventos Realtime e recuperação leve mesmo se o socket falhar.
     useEffect(() => {
-        if (!HAS_SUPABASE_CREDENTIALS) return;
-
-        // handler usado por both realtime channel and polling fallback
-        const handleRealtimeMotoristas = (payload) => {
-            try {
-                const rec = payload.new || payload.record || null;
-                if (!rec || !rec.id) return;
-
-                const parsed = {
-                    ...rec,
-                    lat: rec.lat != null ? Number(rec.lat) : null,
-                    lng: rec.lng != null ? Number(rec.lng) : null
-                };
-
-                if (parsed.lat === null || parsed.lng === null) return;
-
-                setFrota(prev => {
-                    const arr = Array.isArray(prev) ? prev : [];
-                    const antigo = arr.find(m => String(m.id) === String(parsed.id));
-
-                    // 📐 CÁLCULO DE ÂNGULO (BEARING) PARA NÃO ANDAR DE RÉ
-                    if (antigo && antigo.lat && antigo.lng) {
-                        const p1 = { lat: antigo.lat, lng: antigo.lng };
-                        const p2 = { lat: parsed.lat, lng: parsed.lng };
-
-                        // Só calcula se a moto se moveu significativamente
-                        if (p1.lat !== p2.lat || p1.lng !== p2.lng) {
-                            const dLon = (p2.lng - p1.lng) * Math.PI / 180;
-                            const y = Math.sin(dLon) * Math.cos(p2.lat * Math.PI / 180);
-                            const x = Math.cos(p1.lat * Math.PI / 180) * Math.sin(p2.lat * Math.PI / 180) -
-                                Math.sin(p1.lat * Math.PI / 180) * Math.cos(p2.lat * Math.PI / 180) * Math.cos(dLon);
-
-                            let brng = Math.atan2(y, x) * 180 / Math.PI;
-                            const finalAngle = (brng + 360) % 360;
-
-                            // Guarda o ângulo no registro para o MapaLogistica usar
-                            parsed.heading = finalAngle;
-
-                            // Se tiveres o lastAnglesRef acessível aqui, atualiza-o também:
-                            if (typeof lastAnglesRef !== 'undefined' && lastAnglesRef.current) {
-                                try { lastAnglesRef.current.set(String(parsed.id), finalAngle); } catch (e) { }
-                            }
-                        } else {
-                            // Mantém o ângulo anterior se estiver parada
-                            parsed.heading = antigo.heading || 0;
-                        }
-                    }
-
-                    if (antigo) {
-                        return arr.map(m => String(m.id) === String(parsed.id) ? { ...m, ...parsed } : m);
-                    }
-                    return [...arr, parsed];
-                });
-
-            } catch (e) {
-                console.warn('Erro no handler realtime motoristas:', e);
+        if (!HAS_SUPABASE_CREDENTIALS || !supabase) return;
+        return observeDriverPresence(supabase, rows => {
+            setRegistrosFrota(rows);
+            setPresencaAgora(Date.now());
+            setErroPresenca(false);
+        }, {
+            onError: error => {
+                setErroPresenca(true);
+                console.warn('Falha ao sincronizar motoristas:', error?.message || error);
             }
-        };
-
-        // Prefer native Supabase realtime channel when available
-        if (supabase && typeof supabase.channel === 'function') {
-            const canal = supabase
-                .channel('rastreio-v10')
-                .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'motoristas' }, handleRealtimeMotoristas)
-                .subscribe();
-
-            return () => {
-                try { supabase.removeChannel(canal); } catch (e) { canal.unsubscribe && canal.unsubscribe(); }
-            };
-        }
-
-        // Fallback: polling subscribeToTable
-        let stopPolling = null;
-        try {
-            if (typeof subscribeToTable === 'function') {
-                stopPolling = subscribeToTable('motoristas', (res) => {
-                    (res && res.data || []).forEach(r => handleRealtimeMotoristas({ new: r }));
-                }, { pollMs: 1000 });
-            }
-        } catch (e) { /* ignore */ }
-
-        return () => { try { if (stopPolling) stopPolling(); } catch (e) { /* ignore */ } };
+        });
     }, []);
 
     // Route polyline ref (manages drawn optimized route on map)
@@ -2391,26 +2327,9 @@ function App() {
     // Auto-zoom / fitBounds disabled in emergency mode — avoid map re-centering that can trigger freeze
     useEffect(() => { /* disabled (v85 emergency reset) */ }, []);
 
-    // Remover motoristas sem atualização há mais de 2 minutos (evita 'fantasmas')
+    // Expira apenas a presença; o cadastro do motorista permanece disponível.
     useEffect(() => {
-        const INTERVAL = 30 * 1000; // checa a cada 30s
-        const MAX_AGE = 2 * 60 * 1000; // 2 minutos
-        const id = setInterval(() => {
-            setFrota(prev => {
-                try {
-                    const now = Date.now();
-                    return (prev || []).filter(m => {
-                        try {
-                            const last = m.ultima_atualizacao || m.ultimo_sinal || m.updated_at || m.last_seen || null;
-                            if (!last) return true; // sem timestamp, mantém (conservador)
-                            const t = new Date(last).getTime();
-                            if (!t || Number.isNaN(t)) return true;
-                            return (now - t) <= MAX_AGE;
-                        } catch (e) { return true; }
-                    });
-                } catch (e) { return prev; }
-            });
-        }, INTERVAL);
+        const id = setInterval(() => setPresencaAgora(Date.now()), 15_000);
         return () => clearInterval(id);
     }, []);
 
@@ -3303,7 +3222,7 @@ function App() {
                 {/* 3. KPIS (ESTATÍSTICAS RÁPIDAS) - Aparecem em todas as telas */}
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '20px', marginBottom: '30px' }}>
                     <CardKPI titulo="TOTAL DE ENTREGAS" valor={pedidosPendentes.length} cor={theme.accent} />
-                    <CardKPI titulo="MOTORISTAS ONLINE" valor={frota.filter(m => m.esta_online === true).length} cor={theme.success} />
+                    <CardKPI titulo="MOTORISTAS ONLINE" valor={erroPresenca ? "SEM SINAL" : frota.filter(m => m.esta_online === true).length} cor={erroPresenca ? theme.danger : theme.success} />
                     <CardKPI titulo="ROTA ATIVA" valor={rotaAtiva.length > 0 ? 'EM ANDAMENTO' : 'AGUARDANDO'} cor={theme.primary} />
                 </div>
 
@@ -4374,7 +4293,14 @@ function App() {
                                 </thead>
                                 <tbody>
                                     {motoristasPendentes?.map(m => (
-                                        <MotoristaRow key={m.id} m={m} onClick={(mm) => setMotoristaSelecionadoId(String(mm.uuid || mm.id).trim())} entregasAtivos={entregasAtivos} theme={theme} onApprove={(mm) => aprovarMotorista(mm.id)} onReject={(mm) => rejectDriver(mm)} />
+                                        <tr key={m.id}>
+                                            <td style={{ padding: '10px' }}>{m.nome}</td>
+                                            <td style={{ padding: '10px' }}>{m.email || 'Não informado'}</td>
+                                            <td style={{ padding: '10px' }}>{m.telefone || 'Não informado'}</td>
+                                            <td style={{ padding: '10px', textAlign: 'right' }}>
+                                                <button style={btnStyle(theme.success)} onClick={() => aprovarMotorista(m.id)}>Aprovar</button>
+                                            </td>
+                                        </tr>
                                     ))}
                                 </tbody>
                             </table>
